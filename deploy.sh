@@ -17,17 +17,17 @@ IFS=$'\n\t'
 #############################################
 SCRIPT_NAME="$(basename "$0")"
 START_TS="$(date '+%Y%m%d_%H%M%S')"
-LOG_FILE="deploy_${START_TS}.LOG"
+LOG_FILE="deploy_${START_TS}.log"
 
 # Stream stdout+stderr to logfile and console
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 # helpers
-log() { printf '%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*";}
+log() { printf '%s:\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*";}
 die() { log "FATAL: $*"; exit "${2:-1}"; }
 
 cleanup_and_exit() {
-  local rc=${1:-0}
+  local rc=${1:-0}   
   log "Exiting with code $rc. Log saved to $LOG_FILE"
   if [ "${DEBUG:-false}" = true ]; then
   read -rp "DEBUG: Press ENTER to close the script..."
@@ -72,7 +72,8 @@ ensure_gitignored_env() {
     echo "$ENV_FILE" > .gitignore
     log "Created .gitignore and added $ENV_FILE"
   elif ! grep -qxF "$ENV_FILE" .gitignore 2>/dev/null; then
-    echo "$ENV_FILE" >> .gitignore
+     # Ensure we append on a new line
+    printf '\n%s' "$ENV_FILE" >> .gitignore
     log "Added $ENV_FILE to .gitignore"
   fi
 }
@@ -153,6 +154,7 @@ fi
 
 # Validation for subsequent deployments
 validate_env
+ensure_gitignored_env
 
 #############################################
 # SUMMARY & CONFIRMATION
@@ -173,9 +175,10 @@ echo
 # Ask for final confirmation before proceeding (only when not cleanup)
 if [ "$CLEANUP" = false ]; then
   read -rp "Proceed with deployment? (y/N): " CONFIRM
+  echo
   case "$CONFIRM" in
     [yY][eE][sS]|[yY]) log "User confirmed; proceeding." ;;
-    *) log "Aborted by user."; cleanup_and_exit 10 ;;
+    *) log "Deployment aborted by user."; cleanup_and_exit 10 ;;
   esac
 fi
 
@@ -194,6 +197,18 @@ pause_if_debug() {
 REPO_DIR="$(basename -s .git "$GIT_REPO")"
 if [ -z "$REPO_DIR" ]; then
   REPO_DIR="repo_$(date +%s)"
+fi
+
+# Function to detect if running in WSL
+is_wsl() {
+  grep -qi microsoft /proc/version 2>/dev/null
+}
+
+if is_wsl; then
+  log "WSL detected - testing git connectivity..."
+  if ! timeout 5 git ls-remote "$GIT_REPO" >/dev/null 2>&1; then
+    die "WSL git connectivity issue detected. Please fix with: wsl --shutdown (in PowerShell), then restart WSL. Or run this script in Git Bash instead."
+  fi
 fi
 
 log "STEP: Local repo prepare (dir: $REPO_DIR)"
@@ -219,14 +234,18 @@ pause_if_debug()
 
 
 # Validate presence of Dockerfile or docker-compose.yml
-cd "$REPO_DIR"
+if [ ! -d "$REPO_DIR" ]; then
+  die "Repository directory $REPO_DIR does not exist after clone"
+fi
+
+cd "$REPO_DIR" || die "Cannot enter repository directory $REPO_DIR"
+
 if [ ! -f "Dockerfile" ] && [ ! -f "docker-compose.yml" ] && [ ! -f "docker-compose.yaml" ]; then
   die "No Dockerfile or docker-compose.yml found in project root: $(pwd)"
 fi
 log "✅ Dockerfile/docker-compose presence validated in $(pwd)"
 cd - >/dev/null || true
-pause_if_debug()
-
+pause_if_debug  
 
 
 #############################################
