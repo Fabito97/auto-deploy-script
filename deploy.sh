@@ -22,9 +22,29 @@ LOG_FILE="deploy_${START_TS}.log"
 # Stream stdout+stderr to logfile and console
 exec > >(tee -a "$LOG_FILE") 2>&1
 
+# colors
+RED="\033[31m"
+YELLOW="\033[33m"
+GREEN="\033[32m"
+RESET="\033[0m"
+
 # helpers
-log() { printf '%s:\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*";}
-die() { log "FATAL: $*"; exit "${2:-1}"; }
+# log() { printf '%s:\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+log() { 
+  printf "${GREEN}%s${RESET}:\t%s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+die() { 
+  printf '\n'
+  printf "${RED}%s: [ERROR] %s${RESET}\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; exit "${2:-1}"; 
+}
+
+# # helpers
+# log() { printf '%s:\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*";}
+# die()  { 
+#   printf '\n\n' 
+#   log "${RED}%s:\tFATAL: $*"; 
+#   exit "${2:-1}"; 
+# }
 
 cleanup_and_exit() {
   local rc=${1:-0}   
@@ -107,10 +127,8 @@ first_run_onboard() {
   read -rp "Path to SSH private key (absolute or ~, e.g. ~/.ssh/id_rsa): " SSH_KEY
   read -rp "Application internal container port (e.g. 3000): " APP_PORT
 
-
   # validation
- validate_env
-
+  validate_env
 
   # write .env
   {
@@ -175,7 +193,7 @@ echo
 # Ask for final confirmation before proceeding (only when not cleanup)
 if [ "$CLEANUP" = false ]; then
   read -rp "Proceed with deployment? (y/N): " CONFIRM
-  echo
+  printf '\n'
   case "$CONFIRM" in
     [yY][eE][sS]|[yY]) log "User confirmed; proceeding." ;;
     *) log "Deployment aborted by user."; cleanup_and_exit 10 ;;
@@ -185,7 +203,9 @@ fi
 # If debug, pause
 pause_if_debug() {
   if [ "${DEBUG:-false}" = true ]; then
+    printf '\n'
     read -rp "DEBUG: Press ENTER to continue to next step..."
+    printf '\n'
   fi
 }
 
@@ -207,30 +227,38 @@ is_wsl() {
 if is_wsl; then
   log "WSL detected - testing git connectivity..."
   if ! timeout 5 git ls-remote "$GIT_REPO" >/dev/null 2>&1; then
-    die "WSL git connectivity issue detected. Please fix with: wsl --shutdown (in PowerShell), then restart WSL. Or run this script in Git Bash instead."
+    die "Possible WSL git connectivity issue detected.
+    Please confirm that your repository url is correct before trying again.
+    If the issue persists, please fix with: wsl --shutdown (in PowerShell), then restart WSL 
+    Restart windows entirely if the issue persists Or run this script in Git Bash instead."
+  else 
+    log "✅ Git connectivity confirmed";     
   fi
 fi
 
 log "STEP: Local repo prepare (dir: $REPO_DIR)"
 if [ -d "$REPO_DIR/.git" ]; then
-  log "Repo exists locally -> fetching latest"
+  log "Repo exists locally -> fetching latest..."
   cd "$REPO_DIR"
   git fetch --all --prune || die "git fetch failed"
   git checkout "$BRANCH" || die "git checkout $BRANCH failed"
   git pull origin "$BRANCH" || die "git pull failed"
   cd - >/dev/null || true
 else
-  log "Cloning repository locally"
+  log "Cloning repository locally..."
   # If GIT_REPO is HTTPS, inject token. If ssh URL, use as-is.
   if printf '%s\n' "$GIT_REPO" | grep -Eq '^https://'; then
     # Note: PAT may contain special characters; attempt simple substitution.
+    printf '\n'
     AUTH_URL="${GIT_REPO/https:\/\//https://$PAT@}"
-    git clone --branch "$BRANCH" "$AUTH_URL" "$REPO_DIR" || die "git clone failed"
+    git clone --progress --verbose --branch "$BRANCH" "$AUTH_URL" "$REPO_DIR" \
+      && log "✅ Clone Completed" \
+      || die "git clone failed"
   else
-    git clone --branch "$BRANCH" "$GIT_REPO" "$REPO_DIR" || die "git clone failed"
+    git clone --progress  --branch "$BRANCH" "$GIT_REPO" "$REPO_DIR" || die "git clone failed"
   fi
 fi
-pause_if_debug()
+pause_if_debug
 
 
 # Validate presence of Dockerfile or docker-compose.yml
@@ -238,8 +266,8 @@ if [ ! -d "$REPO_DIR" ]; then
   die "Repository directory $REPO_DIR does not exist after clone"
 fi
 
+log "STEP: Checking for Dockerfile/docker-compose presence..."
 cd "$REPO_DIR" || die "Cannot enter repository directory $REPO_DIR"
-
 if [ ! -f "Dockerfile" ] && [ ! -f "docker-compose.yml" ] && [ ! -f "docker-compose.yaml" ]; then
   die "No Dockerfile or docker-compose.yml found in project root: $(pwd)"
 fi
@@ -251,13 +279,24 @@ pause_if_debug
 #############################################
 # SECTION B: TEST SSH CONNECTIVITY (LOCAL)
 #############################################
+SSH_OPT="BatchMode=yes"
+SSH_HOST_OPT="StrictHostKeyChecking=accept-new"
 SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -i ${SSH_KEY/#\~/$HOME}"
+SSH_OPTN=(
+  -o BatchMode=yes
+  -o StrictHostKeyChecking=accept-new
+  -i "${SSH_KEY/#\~/$HOME}"
+)
+
+# printf "ssh ${SSH_OPTS} $SSH_USER@$SERVER_IP"
+
+
 log "STEP: Testing SSH connectivity to $SSH_USER@$SERVER_IP"
-if ! ssh $SSH_OPTS "$SSH_USER@$SERVER_IP" "echo SSH_OK" >/dev/null 2>&1; then
+if ! ssh -v "${SSH_OPTN[@]}" "$SSH_USER@$SERVER_IP" "echo SSH_OK" >/dev/null 2>&1; then
   die "SSH connectivity test failed. Check SSH_USER, SERVER_IP and SSH_KEY"
 fi
 log "✅ SSH connectivity OK"
-pause_if_debug()
+pause_if_debug
 
 
 
@@ -267,7 +306,9 @@ pause_if_debug()
 REMOTE_SCRIPT_PREP=$(cat <<'REMOTE_PREP'
 set -euo pipefail
 # Basic remote bootstrap (Ubuntu/Debian)
-log_remote(){ printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+ GREEN="\033[32m"
+ RESET="\033[0m"
+log_remote() { printf "${GREEN}%s${RESET}:\t%s\n" "$(date +%Y-%m-%d_%H:%M:%S)" "$*"; }
 log_remote "REMOTE: updating packages..."
 if command -v apt-get >/dev/null 2>&1; then
   sudo apt-get update -y
@@ -296,7 +337,7 @@ if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get install -y nginx
     sudo systemctl enable --now nginx
   else
-    log_remote "REMOTE: nginx present: $(nginx -v 2>&1 || true)"
+    log_remote "REMOTE: nginx already installed: $(nginx -v 2>&1 || true)"
   fi
 else
   log_remote "REMOTE: Non-apt system detected, please install Docker, Docker Compose and Nginx manually."
@@ -313,11 +354,11 @@ REMOTE_PREP
 )
 
 log "STEP: Preparing remote server (may require sudo on remote)"
-ssh $SSH_OPTS "$SSH_USER@$SERVER_IP" "bash -s" <<EOF
+ssh -v "${SSH_OPTN[@]}" "$SSH_USER@$SERVER_IP" "bash -s" <<EOF
 $REMOTE_SCRIPT_PREP
 EOF
 log "✅ Remote server prepared (Docker, Nginx checked/installed where possible)"
-pause_if_debug()
+pause_if_debug
 
 
 
@@ -326,16 +367,26 @@ pause_if_debug()
 #############################################
 REMOTE_APP_DIR="~/deployed_apps/${REPO_DIR}"
 
+log "STEP: Preparing remote directory"
+ssh "${SSH_OPTN[@]}" "$SSH_USER@$SERVER_IP" "mkdir -p $REMOTE_APP_DIR" || die "Failed to prepare remote directory"
+
+
+SSH_KEY_EXPANDED="${SSH_KEY/#\~/$HOME}"
+RSYNC_SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $SSH_KEY_EXPANDED"
+
 log "STEP: Transfer project to remote server using rsync"
 # Use rsync for efficient transfers
-rsync -avz -e "ssh $SSH_OPTS" --delete --exclude='.git' "$REPO_DIR/" "$SSH_USER@$SERVER_IP:${REMOTE_APP_DIR}/" || die "rsync transfer failed"
+rsync -avz -e "$RSYNC_SSH" --delete --exclude='.git' "$REPO_DIR/" "$SSH_USER@$SERVER_IP:${REMOTE_APP_DIR}/" || die "rsync transfer failed"
+
 log "✅ Project files transferred to $SSH_USER@$SERVER_IP:$REMOTE_APP_DIR"
-pause_if_debug()
+pause_if_debug
 
 # Build & run containers remotely
 REMOTE_DEPLOY_RUN=$(cat <<'REMOTE_RUN'
 set -euo pipefail
-log_remote(){ printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+ GREEN="\033[32m"
+ RESET="\033[0m"
+log_remote() { printf "${GREEN}%s${RESET}:\t%s\n" "$(date +%Y-%m-%d_%H:%M:%S)" "$*"; }
 APP_DIR="$1"
 cd "$APP_DIR" || exit 3
 
@@ -375,13 +426,13 @@ REMOTE_RUN
 
 
 log "STEP: Starting remote deploy (build/run containers)"
-ssh $SSH_OPTS "$SSH_USER@$SERVER_IP" "bash -s" <<EOF
+ssh "${SSH_OPTN[@]}" "$SSH_USER@$SERVER_IP" "bash -s" <<EOF
 $REMOTE_DEPLOY_RUN
 "$REMOTE_APP_DIR" "$APP_PORT"
 EOF
 
 log "✅ Containers built and started on remote"
-pause_if_debug()
+pause_if_debug
 
 
 
@@ -395,7 +446,9 @@ log "STEP: Configuring Nginx to reverse-proxy to localhost:$APP_PORT"
 
 REMOTE_NGINX_CONF=$(cat <<'NGINX_CONF'
 set -euo pipefail
-log_remote(){ printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+ GREEN="\033[32m"
+ RESET="\033[0m"
+log_remote() { printf "${GREEN}%s${RESET}:\t%s\n" "$(date +%Y-%m-%d_%H:%M:%S)" "$*"; }
 APP_PORT="$1"
 NGINX_SITE="/etc/nginx/sites-available/deployed_app"
 NGINX_LINK="/etc/nginx/sites-enabled/deployed_app"
@@ -440,13 +493,13 @@ NGINX_CONF
 )
 
 # Send nginx config block to remote and fill APP_PORT
-ssh $SSH_OPTS "$SSH_USER@$SERVER_IP" "bash -s" <<EOF
+ssh "${SSH_OPTN[@]}" "$SSH_USER@$SERVER_IP" "bash -s" <<EOF
 $REMOTE_NGINX_CONF
 "$APP_PORT"
 EOF
 
 log "✅ Nginx configured to proxy HTTP -> localhost:$APP_PORT"
-pause_if_debug()
+pause_if_debug
 
 
 
@@ -456,9 +509,11 @@ pause_if_debug()
 log "STEP: Performing health checks"
 
 # Remote check: docker service, container listing, nginx status
-ssh $SSH_OPTS "$SSH_USER@$SERVER_IP" "bash -s" <<'EOF'
+ssh "${SSH_OPTN[@]}" "$SSH_USER@$SERVER_IP" "bash -s" <<'EOF'
 set -euo pipefail
-log_remote(){ printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+ GREEN="\033[32m"
+ RESET="\033[0m"
+log_remote() { printf "${GREEN}%s${RESET}:\t%s\n" "$(date +%Y-%m-%d_%H:%M:%S)" "$*"; }
 log_remote "REMOTE CHECK: docker service status"
 if systemctl is-active --quiet docker; then log_remote "docker: active"; else log_remote "docker: NOT ACTIVE"; fi
 
